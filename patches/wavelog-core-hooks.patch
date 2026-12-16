@@ -1,0 +1,89 @@
+diff -ruN application/config/autoload.php application/config/autoload.php
+--- a/application/config/autoload.php	2026-12-07 14:35:12
++++ b/application/config/autoload.php	2026-12-16 17:36:45
+@@ -52,7 +52,7 @@
+ |	$autoload['libraries'] = array('database', 'session', 'xmlrpc');
+ */
+ 
+-$autoload['libraries'] = array('database', 'session', 'curl', 'OptionsLib', 'Paths', 'Frequency');
++$autoload['libraries'] = array('database', 'session', 'curl', 'OptionsLib', 'Paths', 'Frequency', 'Qso_events');
+ 
+ 
+ /*
+diff -ruN application/models/Logbook_model.php application/models/Logbook_model.php
+--- a/application/models/Logbook_model.php	2026-12-07 14:35:12
++++ b/application/models/Logbook_model.php	2026-12-16 17:36:45
+@@ -6,6 +6,9 @@
+ 
+ class Logbook_model extends CI_Model {
+ 
++	public $last_add_qso_id = 0;
++	public $last_add_qso_error = '';
++
+ 	private $station_result = [];
+ 	private $spot_status_cache = []; // In-memory cache for DX cluster spot statuses
+ 	private $dxcc_object;
+@@ -1044,9 +1047,19 @@
+ 			return $this->sanitize_utf8($data);
+ 		} else {
+ 			$data = $this->sanitize_utf8($data);
+-			$this->db->insert($this->config->item('table_name'), $data);
++			$this->last_add_qso_id = 0;
++			$this->last_add_qso_error = '';
++			if (!$this->db->insert($this->config->item('table_name'), $data)) {
++				// With db_debug off a refused insert is silent, and insert_id() still holds the
++				// PREVIOUS insert's id: carrying on would hand that QSO's id to the uploads below.
++				$error = $this->db->error();
++				$this->last_add_qso_error = $error['message'] ?? 'insert refused';
++				log_message('error', 'add_qso: insert refused for ' . ($data['COL_CALL'] ?? '?') . ' ' . ($data['COL_TIME_ON'] ?? '') . ': ' . $this->last_add_qso_error);
++				return 0;
++			}
+ 
+ 			$last_id = $this->db->insert_id();
++			$this->last_add_qso_id = $last_id;
+ 
+ 			if ($this->session->userdata('user_amsat_status_upload') && $data['COL_PROP_MODE'] == "SAT") {
+ 				$this->upload_amsat_status($data);
+@@ -1153,6 +1166,7 @@
+ 				}
+ 			}
+ 
++				$export_errors = array_merge($export_errors, $this->qso_events->fire('qso_after_insert', $last_id, $data));
+ 				$this->last_export_errors = $export_errors;
+ 			}
+ 
+@@ -2078,6 +2092,7 @@
+ 			$retvals['success']=true;
+ 			$this->notify_qso_change($station_profile->user_id);
+ 			$this->notify_contest_change($this->contest_session_for_notify($this->input->post('id', true)));
++			$this->qso_events->fire('qso_after_update', $this->input->post('id'));
+ 
+ 			// Invalidate DXCluster cache for this callsign
+ 			$this->dxclustercache->invalidate_for_callsign($data['COL_CALL']);
+@@ -2120,6 +2135,7 @@
+ 
+ 		$this->db->where('COL_PRIMARY_KEY', $id);
+ 		$this->db->update($this->config->item('table_name'), $data);
++		$this->qso_events->fire('qso_after_update', $id);
+ 
+ 		if (($old_clublog == 'I' || $old_clublog == 'Y') && $clublog_relevant_update) {
+ 			$this->set_clublog_modified($id);
+@@ -4930,6 +4946,7 @@
+ 			// was just verified, so read it trusted (works without a session too).
+ 			$qso = $this->get_qso($id, true);
+ 			$callsign = ($qso !== null && $qso->num_rows() > 0) ? $qso->row()->COL_CALL : null;
++			if ($callsign !== null) $this->qso_events->fire('qso_before_delete', $qso->row());
+ 
+ 			// Look up before the delete, contest_qsos cascades with it
+ 			$contest_session_id = $this->contest_session_for_notify($id);
+diff -ruN application/views/interface_assets/header.php application/views/interface_assets/header.php
+--- a/application/views/interface_assets/header.php	2026-12-07 14:35:12
++++ b/application/views/interface_assets/header.php	2026-12-16 17:36:45
+@@ -603,6 +603,7 @@
+ 										<li><a class="dropdown-item" href="<?php echo site_url('qrz/export'); ?>" title="Upload to QRZ.com logbook"><i class="fas fa-sync"></i> <?= __("QRZ Logbook"); ?></a></li>
+ 										<li><a class="dropdown-item" href="<?php echo site_url('webadif/export'); ?>" title="Upload to webADIF"><i class="fas fa-sync"></i> <?= __("QO-100 Dx Club Upload"); ?></a></li>
+ 										<li><a class="dropdown-item" href="<?php echo site_url('clublog/export'); ?>" title="Upload to Clublog"><i class="fas fa-sync"></i> <?= __("Clublog Import / Export"); ?></a></li>
++										<li><a class="dropdown-item" href="<?php echo site_url('dxqso'); ?>" title="Two-way sync with DxQSO"><i class="fas fa-sync"></i> <?= __("DxQSO Sync"); ?></a></li>
+ 										<?php
+ 										if ($this->config->item('enable_dcl_interface') ?? false) { ?>
+ 										<li><a class="dropdown-item" href="<?php echo site_url('dcl'); ?>" title="Upload to DCL"><i class="fas fa-sync"></i> <?= __("DCL Export"); ?></a></li>
