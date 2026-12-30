@@ -14,6 +14,10 @@ only keeps it in step.
 
 Made for **Wavelog 3.2.6**.
 
+> **You need a DxQSO membership.** The sync uses a DxQSO API key, and API keys come with a DxQSO
+> membership. New DxQSO accounts get a **7-day trial**, so you can try the Wavelog sync and the rest of
+> DxQSO before you decide.
+
 > ⚠️ **Sync works both ways, including deletes.** Deleting a synced QSO in Wavelog deletes it on
 > DxQSO too. Try it first with a new, empty DxQSO Station (see *Connect a station location*) until
 > you are happy with it.
@@ -118,7 +122,8 @@ $config['dxqso_vendor_token'] = 'the-token-we-send-you';
 
 ## Connect a station location
 
-1. **Create a DxQSO account** at [dxqso.net](https://dxqso.net) if you don't have one.
+1. **Create a DxQSO account** at [dxqso.net](https://dxqso.net) if you don't have one. A new account
+   starts with a 7-day trial that includes API keys; after the trial, the sync needs a DxQSO membership.
 2. **Make a DxQSO Station.** On the
    [Stations page](https://dxqso.net/lotw/stations/), click **Create New Station** and give it the
    same callsign as your Wavelog station location, with your usual grid, DXCC, zones and state.
