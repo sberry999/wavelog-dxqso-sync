@@ -1,11 +1,9 @@
 #!/bin/sh
-# Install the DxQSO Sync add-on into a Wavelog folder.
+# Install the DxQSO Sync add-on into a Wavelog folder (Wavelog 3.2.8 or later).
 #
 #   ./install.sh /path/to/wavelog
 #
-# Copies the add-on's files into Wavelog and applies patches/wavelog-core-hooks.patch, the small
-# change to three Wavelog files that lets the add-on hear when a QSO is added, edited or deleted.
-# Running it again is safe: an already-patched Wavelog is left as it is.
+# Copies the add-on's files into Wavelog. No Wavelog file is changed. Running it again is safe.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -16,18 +14,10 @@ if [ ! -f "$WAVELOG/application/models/Logbook_model.php" ]; then
 	echo "$WAVELOG does not look like a Wavelog folder (no application/models/Logbook_model.php)." >&2
 	exit 1
 fi
-command -v patch >/dev/null 2>&1 || { echo "The 'patch' command is needed." >&2; exit 1; }
-
-if grep -q "qso_events->fire" "$WAVELOG/application/models/Logbook_model.php"; then
-	echo "Wavelog is already patched for QSO events."
-else
-	if ! patch -d "$WAVELOG" -p1 --forward --dry-run -s < "$HERE/patches/wavelog-core-hooks.patch" >/dev/null; then
-		echo "The patch does not apply to this Wavelog version. Nothing was changed." >&2
-		echo "It is made for Wavelog 3.2.6; please open an issue with your version." >&2
-		exit 1
-	fi
-	patch -d "$WAVELOG" -p1 --forward -s --no-backup-if-mismatch < "$HERE/patches/wavelog-core-hooks.patch"
-	echo "Patched Wavelog for QSO events."
+# 3.2.8 is the first Wavelog that announces edits and deletes, which this version relies on.
+if ! grep -q "function qso_event" "$WAVELOG/application/libraries/Mh.php" 2>/dev/null; then
+	echo "This add-on needs Wavelog 3.2.8 or later. Please upgrade Wavelog first. Nothing was changed." >&2
+	exit 1
 fi
 
 (cd "$HERE/src" && find application -type f) | while read -r f; do
@@ -36,10 +26,23 @@ fi
 done
 echo "Copied the DxQSO Sync add-on files."
 
+# Versions before 3.2.8 patched Wavelog and added a QSO events library. Once nothing loads it
+# (a Wavelog upgrade replaces the patched files), it is removed.
+for f in application/libraries/Qso_events.php application/config/qso_events.php; do
+	if [ -f "$WAVELOG/$f" ]; then
+		if grep -q "Qso_events" "$WAVELOG/application/config/autoload.php"; then
+			echo "Note: Wavelog still has the earlier add-on's patch; $f was left in place." >&2
+		else
+			rm -f "$WAVELOG/$f"
+			echo "Removed $f (no longer needed)."
+		fi
+	fi
+done
+
 # Keep the owner of the files Wavelog already has (www-data, or wavelog in the official image).
 OWNER="$(stat -c '%U:%G' "$WAVELOG/application/models/Logbook_model.php" 2>/dev/null || true)"
 if [ -n "$OWNER" ] && [ "$(id -u)" = 0 ]; then
 	(cd "$HERE/src" && find application -type f) | while read -r f; do chown "$OWNER" "$WAVELOG/$f"; done
 fi
 
-echo "Done. In Wavelog: your callsign menu > Third-Party Services > DxQSO Sync."
+echo "Done. In Wavelog, open index.php/dxqso (for example https://your-wavelog/index.php/dxqso)."

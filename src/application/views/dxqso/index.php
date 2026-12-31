@@ -21,13 +21,20 @@ $schedule_off = array_filter(array('dxqso_upload', 'dxqso_download'), function (
 
 	<?php if ($schedule_off) { ?>
 	<div class="alert alert-warning" role="alert">
-		<?= __("The scheduled DxQSO jobs are switched off, so QSOs are only exchanged as they are saved and when you press Sync now."); ?>
+		<?= __("The scheduled DxQSO jobs are switched off, so QSOs are only exchanged as they are saved (with MQTT) and when you press Sync now."); ?>
 		<?php if ($this->session->userdata('user_type') == 99) { ?>
 			<?= sprintf(__("Switch on %s in the %s."), '<em>dxqso_upload</em> / <em>dxqso_download</em>',
 				"<a href='" . site_url('cron') . "'>" . __("Cron Manager") . "</a>"); ?>
 		<?php } else { ?>
 			<?= __("Ask your Wavelog administrator to switch them on in the Cron Manager."); ?>
 		<?php } ?>
+	</div>
+	<?php } ?>
+
+	<?php if (!$mqtt_on) { ?>
+	<div class="alert alert-info" role="alert">
+		<?= __("Wavelog's MQTT is not set up, so QSOs go to DxQSO on the schedule even when a location is set to send them as each QSO is saved."); ?>
+		<a href="https://github.com/sberry999/wavelog-dxqso-sync#send-qsos-as-you-save-them-mqtt" target="_blank" rel="noopener"><?= __("How to set it up"); ?></a>
 	</div>
 	<?php } ?>
 

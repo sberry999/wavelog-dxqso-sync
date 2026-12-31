@@ -12,7 +12,7 @@ An add-on for [Wavelog](https://www.wavelog.org) that keeps a Wavelog station lo
 Each Wavelog station location is paired with one DxQSO Station. Wavelog stays your logger; the add-on
 only keeps it in step.
 
-Made for **Wavelog 3.2.6**.
+Made for **Wavelog 3.2.8 or later**. No Wavelog file is changed.
 
 > **You need a DxQSO membership.** The sync uses a DxQSO API key, and API keys come with a DxQSO
 > membership. New DxQSO accounts get a **7-day trial**, so you can try the Wavelog sync and the rest of
@@ -28,25 +28,22 @@ Only the add-on. Wavelog itself is not included.
 
 | Path | What it is |
 |---|---|
-| `src/application/` | The add-on: a settings page, its controller, the sync model, and a small QSO events library with its config |
-| `patches/wavelog-core-hooks.patch` | A small change to three Wavelog files (see below) |
-| `install.sh` | Copies the add-on into a Wavelog folder and applies the patch |
-| `Dockerfile` | The official Wavelog image with the add-on installed |
+| `src/application/` | The add-on: a settings page, its controller and the sync model |
+| `install.sh` | Copies the add-on into a Wavelog folder |
+| `Dockerfile`, `docker/` | The official Wavelog image with the add-on installed and the listener started |
 
-### Why there is a patch
+### How your changes reach DxQSO
 
-Wavelog has no plugin system yet, so the add-on cannot hear when a QSO is added, edited or deleted
-without a small change to Wavelog itself. The patch adds that and nothing DxQSO-specific:
+- **On the schedule (always).** The scheduled upload finds every QSO that is new, edited or
+  deleted since the last one, whatever made the change: the QSO screen, an ADIF import, a batch
+  edit, the API or Wavelog's own LoTW and QRZ downloads.
+- **As they happen (optional, with MQTT).** Wavelog 3.2.8 and later can announce each QSO
+  logged, edited or deleted on an [MQTT broker](https://docs.wavelog.org/developer/mqtt/). The
+  add-on's listener hears those and sends the change to DxQSO about two seconds later. If the
+  listener or the broker is down for a while, nothing is lost: the next scheduled upload catches
+  up.
 
-- `application/models/Logbook_model.php`: four one-line calls that announce a QSO being added,
-  edited or deleted, plus the id of a newly saved QSO;
-- `application/config/autoload.php`: loads the events library;
-- `application/views/interface_assets/header.php`: adds **DxQSO Sync** to the
-  *Third-Party Services* menu.
-
-If a listener ever fails, the failure is logged and Wavelog carries on; it can never stop a QSO being
-saved or deleted. We would like to offer the Wavelog team general-purpose hook points, so that
-add-ons like this one need no patch at all.
+DxQSO's own changes come back into Wavelog on the scheduled download.
 
 ## Install
 
@@ -74,6 +71,7 @@ services:
     container_name: wavelog-main
     depends_on:
       - wavelog-db
+      - wavelog-mqtt
     environment:
       CI_ENV: docker
     volumes:
@@ -82,6 +80,14 @@ services:
       - wavelog-userdata:/var/www/html/userdata
     ports:
       - "127.0.0.1:8086:80"
+    restart: unless-stopped
+
+  # Optional: lets QSOs reach DxQSO as you save them (see "Send QSOs as you save them").
+  # Reachable only by the other containers here; no port is opened on your computer.
+  wavelog-mqtt:
+    image: eclipse-mosquitto:2
+    container_name: wavelog-mqtt
+    command: mosquitto -c /mosquitto-no-auth.conf
     restart: unless-stopped
 
 volumes:
@@ -94,8 +100,9 @@ volumes:
 Run `docker compose up -d`, open `http://127.0.0.1:8086/install/` and complete Wavelog's installer
 (database host `wavelog-db`, database and user `wavelog`, and the password you chose).
 
-Already running Wavelog in Docker? Change only the `image:` line of the Wavelog service and run
-`docker compose up -d`. Your database and settings are kept.
+Already running Wavelog in Docker? Change the `image:` line of the Wavelog service, add the
+`wavelog-mqtt` service if you want QSOs sent as you save them, and run `docker compose up -d`.
+Your database and settings are kept.
 
 > On a Mac, keep the database in a Docker volume as shown. In an ordinary folder it can be corrupted.
 
@@ -106,7 +113,7 @@ git clone https://github.com/sberry999/wavelog-dxqso-sync.git
 sudo ./wavelog-dxqso-sync/install.sh /var/www/html     # your Wavelog folder
 ```
 
-The script checks that the patch fits your Wavelog version before changing anything. Running it
+The script checks that your Wavelog is 3.2.8 or later before changing anything. Running it
 again is safe.
 
 You also need a DxQSO **vendor token** for Wavelog, which identifies the app to the DxQSO API (it is
@@ -118,7 +125,7 @@ If you install into a folder, [ask us for it](https://dxqso.org/contact) and add
 $config['dxqso_vendor_token'] = 'the-token-we-send-you';
 ```
 
-**After upgrading Wavelog**, run `install.sh` again: an upgrade replaces the three patched files.
+**After upgrading Wavelog**, run `install.sh` again if the upgrade removed the add-on's files.
 
 ## Connect a station location
 
@@ -130,10 +137,12 @@ $config['dxqso_vendor_token'] = 'the-token-we-send-you';
 3. **Copy its key.** On the Station's card, click the key icon (*Generate API token*), then the copy
    icon. You can use an **account API key** from the top of the Stations page instead: it covers
    every Station on your account. A read-only key brings QSOs into Wavelog but never sends any.
-4. **Paste it into Wavelog.** Click your callsign at the top right, then
-   **Third-Party Services → DxQSO Sync**. On the station location's row:
+4. **Paste it into Wavelog.** Open the DxQSO Sync page at `index.php/dxqso` on your Wavelog, for
+   example `http://127.0.0.1:8086/index.php/dxqso` (bookmark it: Wavelog has no menu entry for
+   add-ons). On the station location's row:
    - **DxQSO key:** paste the token or key;
-   - **Send QSOs to DxQSO:** *As each QSO is saved*, or *On the schedule only*;
+   - **Send QSOs to DxQSO:** *As each QSO is saved* (needs MQTT, see below; without it QSOs go on
+     the schedule), or *On the schedule only*;
    - **Bring DxQSO changes here:** *Yes*.
 
    Click **Save**. **Sync now** runs an upload and a download straight away and shows what happened.
@@ -142,6 +151,62 @@ $config['dxqso_vendor_token'] = 'the-token-we-send-you';
 
 The first download fetches everything already in the Station; after that, each download fetches only
 what changed.
+
+## Send QSOs as you save them (MQTT)
+
+Optional. Without it everything still syncs, on the schedule.
+
+1. **A broker.** With Docker, add the `wavelog-mqtt` service shown above. Otherwise install
+   [Mosquitto](https://mosquitto.org) or use one you already run.
+2. **Tell Wavelog about it.** Add to Wavelog's `config.php` (with Docker,
+   `application/config/docker/config.php` in the `wavelog-config` volume):
+
+   ```php
+   $config['mqtt_server'] = 'wavelog-mqtt';   // or your broker's address
+   $config['mqtt_port'] = 1883;
+   // $config['mqtt_username'] = '...';  $config['mqtt_password'] = '...';  if your broker needs them
+   ```
+
+3. **Start the listener.** The Docker image starts it by itself (restart the container after
+   changing `config.php`, or wait five minutes). In a Wavelog folder, run it as the user Wavelog
+   runs as, and keep it running, for example with systemd:
+
+   ```ini
+   # /etc/systemd/system/wavelog-dxqso-listener.service
+   [Unit]
+   Description=DxQSO Sync listener for Wavelog
+   After=network-online.target mariadb.service mosquitto.service
+
+   [Service]
+   User=www-data
+   WorkingDirectory=/var/www/html
+   ExecStart=/usr/bin/php index.php dxqso listen
+   Restart=always
+   RestartSec=10
+
+   [Install]
+   WantedBy=multi-user.target
+   ```
+
+   Then `sudo systemctl enable --now wavelog-dxqso-listener`.
+
+The listener prints a line for each upload it makes. With Docker, see them with
+`docker logs wavelog-main`. To turn it off in Docker, set `DXQSO_LISTENER: "false"` on the Wavelog
+service.
+
+## Upgrading from the add-on for Wavelog 3.2.6
+
+That version patched three Wavelog files; this one changes none.
+
+- **Docker:** use the new image (`latest`, or a `3.2.8-dxqso` tag). Nothing else to do.
+- **Wavelog folder:** take the old patch out before you upgrade Wavelog, then upgrade Wavelog to
+  3.2.8 or later and run the new `install.sh`:
+
+  ```bash
+  git -C wavelog-dxqso-sync show f183eea:patches/wavelog-core-hooks.patch | patch -d /var/www/html -p1 -R
+  ```
+
+Your settings and sync state are kept and carried over the first time the new version runs.
 
 ## Good to know
 
@@ -155,12 +220,10 @@ what changed.
 
 ## Uninstall
 
-On the DxQSO Sync page, empty the key of each location and save. To remove the code, reverse the
-patch and delete the add-on's files:
-
-```bash
-patch -d /var/www/html -p1 -R < patches/wavelog-core-hooks.patch
-```
+On the DxQSO Sync page, empty the key of each location and save. To remove the code, delete the
+add-on's files (`application/controllers/Dxqso.php`, `application/models/Dxqso_model.php` and
+`application/views/dxqso/`) and stop the listener if you run one. The add-on's own `dxqso_*`
+tables can then be dropped.
 
 With Docker, switch the `image:` line back to `ghcr.io/wavelog/wavelog`.
 

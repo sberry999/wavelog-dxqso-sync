@@ -22,9 +22,12 @@
  *   dxqso_qso              QSO -> DxQSO id and upload status (N new, Y sent, M changed since,
  *                          R rejected). A QSO with no row has never been sent.
  *   dxqso_pending_deletes  deletes waiting for DxQSO to be reachable
- * Wavelog tells this model about new, edited and deleted QSOs through QSO events
- * (application/libraries/Qso_events.php): on_qso_after_insert, on_qso_after_update,
- * on_qso_before_delete.
+ *
+ * No change to Wavelog is needed. The scheduled upload finds everything itself: a QSO with no
+ * dxqso_qso row is new, one whose last_modified is later than its uploaded_at was edited, and
+ * a dxqso_qso row whose QSO is gone was deleted (purge_orphans queues its delete). When Wavelog
+ * publishes QSO events over MQTT (Wavelog 3.2.8 or later, $config['mqtt_server'] set), the
+ * listener (index.php/dxqso/listen, see mqtt_changes) sends them as they happen instead.
  */
 class Dxqso_model extends CI_Model {
 
@@ -37,13 +40,8 @@ class Dxqso_model extends CI_Model {
 	const DELETE_BATCH = 1000;         // DxQSO accepts up to 2000 per request
 	const DOWNLOAD_OVERLAP = 120;      // seconds re-read on each download, for clock skew
 
-	// Set while a download applies DxQSO's deletions, so deleting the local copy does not
-	// send the same delete straight back.
-	public $suppress_delete_push = false;
-
 	private $columns = null;
 	private static $schema_ready = false;
-	private $station_cache = array();
 
 	/* ── Settings ─────────────────────────────────────────────────────────────────── */
 
@@ -135,15 +133,36 @@ class Dxqso_model extends CI_Model {
 	 */
 	function purge_orphans() {
 		$this->ensure_schema();
-		$this->db->query('delete x from dxqso_qso x left join ' . $this->config->item('table_name') .
-			' q on q.COL_PRIMARY_KEY = x.qso_key where q.COL_PRIMARY_KEY is null');
-		$gone = $this->db->affected_rows();
-		// A deleted station location's settings and queued deletes go with it.
+		// A deleted station location's settings and queued deletes go with it. Done first, so
+		// that the QSOs Wavelog removed with the location are not deleted on DxQSO below.
 		foreach (array('dxqso_station', 'dxqso_pending_deletes') as $t) {
 			$this->db->query('delete d from ' . $t . ' d left join station_profile sp on sp.station_id = d.station_id' .
 				' where sp.station_id is null');
 		}
-		return $gone;
+		return $this->queue_gone(null);
+	}
+
+	/*
+	 * QSOs that were synced and have since been deleted here (all of them, or the listed keys):
+	 * queue their delete for DxQSO and forget them. Only for station locations that still sync.
+	 * A QSO that still exists is left alone, whatever an MQTT message said about it.
+	 * Returns how many were forgotten.
+	 */
+	function queue_gone($keys) {
+		if ($keys !== null && !$keys) {
+			return 0;
+		}
+		$table = $this->config->item('table_name');
+		$only = ($keys === null) ? '' : ' and x.qso_key in ?';
+		$args = ($keys === null) ? array() : array(array_map('intval', $keys));
+		$this->db->query('insert into dxqso_pending_deletes (station_id, qso_id, created_at)' .
+			' select x.station_id, x.qso_id, now() from dxqso_qso x' .
+			' join dxqso_station ds on ds.station_id = x.station_id' .
+			' left join ' . $table . ' q on q.COL_PRIMARY_KEY = x.qso_key' .
+			' where q.COL_PRIMARY_KEY is null and coalesce(x.qso_id, "") <> ""' . $only, $args);
+		$this->db->query('delete x from dxqso_qso x left join ' . $table . ' q on q.COL_PRIMARY_KEY = x.qso_key' .
+			' where q.COL_PRIMARY_KEY is null' . $only, $args);
+		return $this->db->affected_rows();
 	}
 
 	/*
@@ -215,6 +234,9 @@ class Dxqso_model extends CI_Model {
 				' qso_key bigint unsigned not null primary key,' .
 				' qso_id varchar(64) null default null,' .
 				' status char(1) not null,' .
+				// The station location it was synced from, so a delete here can be sent
+				// with the right key after the QSO itself is gone.
+				' station_id int unsigned null default null,' .
 				' uploaded_at datetime null default null,' .
 				' key idx_dxqso_qso_id (qso_id)' .
 				') engine=InnoDB default charset=utf8mb4');
@@ -227,6 +249,11 @@ class Dxqso_model extends CI_Model {
 					' or (COL_DXQSO_QSO_ID is not null and COL_DXQSO_QSO_ID <> "")');
 			}
 		}
+		if (isset($have['dxqso_qso']) && !$this->db->field_exists('station_id', 'dxqso_qso')) {
+			// Earlier builds had no station_id: add it and fill it in from the QSOs.
+			$this->db->query('alter table dxqso_qso add column station_id int unsigned null default null after status');
+			$this->db->query('update dxqso_qso x join ' . $table . ' q on q.COL_PRIMARY_KEY = x.qso_key set x.station_id = q.station_id');
+		}
 		if (!isset($have['dxqso_pending_deletes'])) {
 			$this->db->query('create table if not exists dxqso_pending_deletes (' .
 				' id int unsigned not null auto_increment primary key,' .
@@ -238,57 +265,42 @@ class Dxqso_model extends CI_Model {
 		self::$schema_ready = true;
 	}
 
-	/* ── QSO events (fired by Logbook_model) ───────────────────────────────────────── */
+	/* ── MQTT (Wavelog 3.2.8 or later) ─────────────────────────────────────────────── */
 
-	/* A QSO was saved: send it now when its station location sends in real time. */
-	function on_qso_after_insert($qso_key, $data) {
-		$station = $this->cached_station($data['station_id'] ?? null);
-		if (!$station || (int) $station->dxqso_realtime !== 1) {
-			return array();
-		}
-		$r = $this->upload_one($qso_key);
-		$messages = array();
-		foreach (($r['errors'] ?? array()) as $e) {
-			$messages[] = array('provider' => 'DxQSO', 'message' => $e);
-		}
-		return $messages;
-	}
-
-	/* A QSO was edited: a QSO already sent (or rejected) is sent again, with its DxQSO id. */
-	function on_qso_after_update($qso_key) {
+	/*
+	 * The listener heard that QSOs of one station location were logged, edited or deleted.
+	 * Edited ones are marked to be sent again, deleted ones are queued for DxQSO, and a
+	 * location that sends in real time uploads straight away. Returns upload_station()'s result,
+	 * or null when the location does not sync or only sends on the schedule.
+	 */
+	function mqtt_changes($station_id, $edited, $deleted) {
 		$this->ensure_schema();
-		$this->db->where('qso_key', $qso_key)->where_in('status', array('Y', 'R'))
-			->update('dxqso_qso', array('status' => 'M'));
-		return array();
-	}
-
-	/* A QSO is about to be deleted. */
-	function on_qso_before_delete($row) {
-		$this->qso_deleted($row);
-		return array();
-	}
-
-	private function cached_station($station_id) {
-		if ($station_id === null || $station_id === '') {
+		if ($edited) {
+			// Already covered by last_modified; this also catches an edit made in the same
+			// second as the upload before it.
+			$this->db->where_in('qso_key', array_map('intval', $edited))->where_in('status', array('Y', 'R'))
+				->update('dxqso_qso', array('status' => 'M'));
+		}
+		$this->queue_gone($deleted);
+		$station = $this->station($station_id);
+		if (!$station || (int) $station->dxqso_realtime !== 1) {
 			return null;
 		}
-		if (!array_key_exists($station_id, $this->station_cache)) {
-			$this->station_cache[$station_id] = $this->station($station_id);
-		}
-		return $this->station_cache[$station_id];
+		return $this->upload_station($station);
 	}
 
 	/* Record what DxQSO said about one QSO. A null id keeps the one already held. */
-	private function set_qso_state($qso_key, $status, $qso_id = null) {
-		$now = date('Y-m-d H:i:s');
+	private function set_qso_state($qso_key, $station_id, $status, $qso_id = null) {
+		// now() is the database's clock, the same one that sets the QSO's last_modified.
 		if ($qso_id !== null && $qso_id !== '') {
-			$this->db->query('insert into dxqso_qso (qso_key, qso_id, status, uploaded_at) values (?, ?, ?, ?)' .
-				' on duplicate key update qso_id = values(qso_id), status = values(status), uploaded_at = values(uploaded_at)',
-				array($qso_key, $qso_id, $status, $now));
+			$this->db->query('insert into dxqso_qso (qso_key, qso_id, status, station_id, uploaded_at) values (?, ?, ?, ?, now())' .
+				' on duplicate key update qso_id = values(qso_id), status = values(status),' .
+				' station_id = values(station_id), uploaded_at = values(uploaded_at)',
+				array($qso_key, $qso_id, $status, $station_id));
 		} else {
-			$this->db->query('insert into dxqso_qso (qso_key, status, uploaded_at) values (?, ?, ?)' .
-				' on duplicate key update status = values(status), uploaded_at = values(uploaded_at)',
-				array($qso_key, $status, $now));
+			$this->db->query('insert into dxqso_qso (qso_key, status, station_id, uploaded_at) values (?, ?, ?, now())' .
+				' on duplicate key update status = values(status), station_id = values(station_id), uploaded_at = values(uploaded_at)',
+				array($qso_key, $status, $station_id));
 		}
 	}
 
@@ -378,7 +390,9 @@ class Dxqso_model extends CI_Model {
 				' left outer join dxcc_entities d on q.col_my_dxcc = d.adif' .
 				' left join dxqso_qso x on x.qso_key = q.COL_PRIMARY_KEY' .
 				' where q.station_id = ? and q.COL_PRIMARY_KEY > ?' .
-				' and (x.qso_key is null or x.status in ("N", "M"))' .
+				// New, marked as changed, or edited since it was last sent (or rejected).
+				' and (x.qso_key is null or x.status in ("N", "M")' .
+				' or (x.status in ("Y", "R") and q.last_modified > x.uploaded_at))' .
 				' order by q.COL_PRIMARY_KEY limit ' . self::UPLOAD_BATCH,
 				array($station->station_id, $last_key))->result();
 			if (!$rows) {
@@ -389,30 +403,6 @@ class Dxqso_model extends CI_Model {
 				break;     // auth failure or DxQSO unreachable: try again next run
 			}
 		}
-		return $result;
-	}
-
-	/* Send one QSO now (real-time upload after it is saved). */
-	function upload_one($primary_key) {
-		$qso = $this->db->query('select station_id from ' . $this->config->item('table_name') . ' where COL_PRIMARY_KEY = ?', array($primary_key))->row();
-		if (!$qso) {
-			return null;
-		}
-		$station = $this->station($qso->station_id);
-		if (!$station || (int) $station->dxqso_realtime !== 1) {
-			return null;
-		}
-		if (!$this->load->is_loaded('AdifHelper')) {
-			$this->load->library('AdifHelper');
-		}
-		$rows = $this->db->query(
-			'select q.*, sp.*, d.name as station_country, x.qso_id as dxqso_qso_id from ' . $this->config->item('table_name') . ' q' .
-			' left join station_profile sp on q.station_id = sp.station_id' .
-			' left outer join dxcc_entities d on q.col_my_dxcc = d.adif' .
-			' left join dxqso_qso x on x.qso_key = q.COL_PRIMARY_KEY where q.COL_PRIMARY_KEY = ?',
-			array($primary_key))->result();
-		$result = array('sent' => 0, 'rejected' => 0, 'deleted' => 0, 'errors' => array());
-		$this->upload_rows($station, $rows, $result);
 		return $result;
 	}
 
@@ -441,13 +431,13 @@ class Dxqso_model extends CI_Model {
 			}
 			if (($r['action'] ?? '') === 'rejected') {
 				// 'R' = DxQSO rejected it; an edit here sets it back to M and it is tried again.
-				$this->set_qso_state($row->COL_PRIMARY_KEY, 'R');
+				$this->set_qso_state($row->COL_PRIMARY_KEY, $row->station_id, 'R');
 				$result['rejected']++;
 				$result['errors'][] = sprintf(__("DxQSO rejected %s on %s %s: %s"), $row->COL_CALL,
 					$row->COL_TIME_ON, $row->COL_BAND, $r['reason'] ?? '');
 				continue;
 			}
-			$this->set_qso_state($row->COL_PRIMARY_KEY, 'Y', $r['qso_id'] ?? null);
+			$this->set_qso_state($row->COL_PRIMARY_KEY, $row->station_id, 'Y', $r['qso_id'] ?? null);
 			$result['sent']++;
 		}
 		return true;
@@ -502,34 +492,6 @@ class Dxqso_model extends CI_Model {
 	}
 
 	/* ── Deletes ───────────────────────────────────────────────────────────────────── */
-
-	/*
-	 * A synced QSO is about to be deleted here: delete it on DxQSO too. Sent now when the
-	 * station sends in real time, otherwise (or when DxQSO cannot be reached) queued for the
-	 * next upload. Called (through on_qso_before_delete) BEFORE the row goes.
-	 */
-	function qso_deleted($row) {
-		$this->ensure_schema();
-		$known = $this->db->where('qso_key', $row->COL_PRIMARY_KEY)->get('dxqso_qso')->row();
-		if (!$known) {
-			return;
-		}
-		$this->db->where('qso_key', $row->COL_PRIMARY_KEY)->delete('dxqso_qso');
-		if ($this->suppress_delete_push || empty($known->qso_id)) {
-			return;
-		}
-		$station = $this->station($row->station_id);
-		if (!$station) {
-			return;
-		}
-		$this->db->insert('dxqso_pending_deletes', array(
-			'station_id' => $row->station_id, 'qso_id' => $known->qso_id,
-			'created_at' => date('Y-m-d H:i:s')));
-		if ((int) $station->dxqso_realtime === 1) {
-			$errors = array();
-			$this->flush_deletes($station, $errors);
-		}
-	}
 
 	/* Send this station's queued deletes. Returns how many DxQSO accepted. */
 	function flush_deletes($station, &$errors) {
@@ -649,9 +611,10 @@ class Dxqso_model extends CI_Model {
 		if (!empty($record['DELETED'])) {
 			if ($local) {
 				$this->load->model('logbook_model');
-				$this->suppress_delete_push = true;
 				$this->logbook_model->delete($local->COL_PRIMARY_KEY, $station->user_id);
-				$this->suppress_delete_push = false;
+				// Forget it at once: a dxqso_qso row whose QSO is gone reads as deleted here,
+				// and its delete would be sent straight back to DxQSO.
+				$this->db->where('qso_key', $local->COL_PRIMARY_KEY)->delete('dxqso_qso');
 				$result['deleted']++;
 			}
 			return;
@@ -663,8 +626,18 @@ class Dxqso_model extends CI_Model {
 				return;
 			}
 			$this->db->where('COL_PRIMARY_KEY', $local->COL_PRIMARY_KEY)->update($table, $this->record_columns($record));
-			$this->set_qso_state($local->COL_PRIMARY_KEY, 'Y');
+			$this->set_qso_state($local->COL_PRIMARY_KEY, $station->station_id, 'Y');
 			$result['updated']++;
+			return;
+		}
+
+		// Deleted here and not yet deleted on DxQSO (queued, or not yet noticed): do not bring it back.
+		$gone = $this->db->query('select 1 from dxqso_pending_deletes where qso_id = ? and station_id = ?' .
+			' union all select 1 from dxqso_qso x left join ' . $table . ' q on q.COL_PRIMARY_KEY = x.qso_key' .
+			' where x.qso_id = ? and q.COL_PRIMARY_KEY is null limit 1',
+			array($qso_id, $station->station_id, $qso_id))->row();
+		if ($gone) {
+			$result['skipped']++;
 			return;
 		}
 
@@ -677,7 +650,7 @@ class Dxqso_model extends CI_Model {
 		if (($match[0] ?? '') === 'Found') {
 			$existing = $this->db->where('qso_key', $match[1])->get('dxqso_qso')->row();
 			if (!$existing || empty($existing->qso_id)) {
-				$this->set_qso_state($match[1], 'Y', $qso_id);
+				$this->set_qso_state($match[1], $station->station_id, 'Y', $qso_id);
 				$result['linked']++;
 				return;
 			}
@@ -704,39 +677,38 @@ class Dxqso_model extends CI_Model {
 		}
 		// Parameters, in order: skipDuplicate, markClublog, markLotw, dxccAdif, markQrz, markEqsl,
 		// markHrd, markDcl, skipexport (true: never echo a download back out), operatorName,
-		// apicall, skipStationCheck, batchmode, station_id_ok (true: no session in cron),
-		// station_profile, station_qslmsg, skipGridCheck (true: the Station keeps its QSOs).
-		$this->logbook_model->last_add_qso_id = 0;
-		$this->logbook_model->last_add_qso_error = '';
-		$error = $this->logbook_model->import($adif, $station->station_id, true, false, false, false, false,
-			false, false, false, true, false, true, false, false, true, null, null, true);
-		if (is_array($error)) {
-			$error = $error['error'] ?? '';
-		}
-		if ($error !== '' && $error !== null) {
-			$result['errors'][] = strip_tags((string) $error);
+		// apicall (false: no "QSO logged" MQTT event for a download), skipStationCheck,
+		// batchmode (true: hand back the row instead of saving it), station_id_ok (true: no
+		// session in cron), station_profile, station_qslmsg, skipGridCheck (true: the Station
+		// keeps its QSOs).
+		$prepared = $this->logbook_model->import($adif, $station->station_id, true, false, false, false, false,
+			false, false, false, true, false, false, false, true, true, null, null, true);
+		$error = is_array($prepared) ? ($prepared['error'] ?? '') : (string) $prepared;
+		if ($error !== '') {
+			$result['errors'][] = strip_tags($error);
 			return;
 		}
-		// Take the id from add_qso() itself, never from insert_id() or a call/time/band match: a
-		// refused insert leaves insert_id() on the PREVIOUS QSO, and a match can land on a
-		// neighbour. Either way this record's DxQSO id would go onto another QSO.
-		$id = (int) $this->logbook_model->last_add_qso_id;
-		if (!$id) {
+		$row = $prepared['raw_qso'] ?? null;
+		if (!is_array($row) || !$row) {
+			$result['errors'][] = sprintf('%s %s %s %s not added: Wavelog prepared no QSO', $record['CALL'] ?? '?',
+				$time_on, $record['BAND'] ?? '', $record['MODE'] ?? '');
+			return;
+		}
+		// The import fills MY_* (grid, park, city, zones...) from this station location. A
+		// download is DxQSO's record, made wherever the operator was: keep its own values.
+		// (Matters most with an account key, where one location receives every Station.)
+		$row = array_merge($row, $this->my_columns($record));
+		// Saved here, so the new QSO's id comes from this insert and nowhere else: a match by
+		// call/time/band can land on a neighbour, and this record's DxQSO id would go onto it.
+		if (!$this->db->insert($table, $row)) {
+			$e = $this->db->error();
 			$result['errors'][] = sprintf('%s %s %s %s not added: %s', $record['CALL'] ?? '?', $time_on,
-				$record['BAND'] ?? '', $record['MODE'] ?? '', $this->logbook_model->last_add_qso_error ?: 'insert refused');
+				$record['BAND'] ?? '', $record['MODE'] ?? '', $e['message'] ?? 'insert refused');
 			return;
 		}
-		if ($id) {
-			// The import fills MY_* (grid, park, city, zones...) from this station location. A
-			// download is DxQSO's record, made wherever the operator was: keep its own values.
-			// (Matters most with an account key, where one location receives every Station.)
-			$mine = $this->my_columns($record);
-			if ($mine) {
-				$this->db->where('COL_PRIMARY_KEY', $id)->update($table, $mine);
-			}
-			$this->set_qso_state($id, 'Y', $qso_id);
-			$result['inserted']++;
-		}
+		$id = (int) $this->db->insert_id();
+		$this->set_qso_state($id, $station->station_id, 'Y', $qso_id);
+		$result['inserted']++;
 	}
 
 	/* The record's own MY_* columns (only those it carries and the log has). */

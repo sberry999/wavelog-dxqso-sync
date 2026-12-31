@@ -8,6 +8,8 @@
  *   index.php/dxqso/upload    (cron)  send pending QSOs and deletes for every synced station
  *   index.php/dxqso/download  (cron)  apply DxQSO's changes to every synced station
  *   index.php/dxqso/sync      (user)  both, now, for the signed-in user's station locations
+ *   php index.php dxqso listen (command line)  send QSO changes as Wavelog publishes them over
+ *                                         MQTT (Wavelog 3.2.8 or later, $config['mqtt_server'])
  */
 class Dxqso extends CI_Controller {
 
@@ -33,6 +35,7 @@ class Dxqso extends CI_Controller {
 				$data['cron_enabled'][$cron->id] = ((string) $cron->enabled === '1');
 			}
 		}
+		$data['mqtt_on'] = (($this->config->item('mqtt_server') ?? '') !== '');
 		$this->load->view('interface_assets/header', $data);
 		$this->load->view('dxqso/index', $data);
 		$this->load->view('interface_assets/footer');
@@ -107,6 +110,74 @@ class Dxqso extends CI_Controller {
 		}
 		header('Content-Type: application/json');
 		echo json_encode(array('stations' => $out));
+	}
+
+	/*
+	 * Long-running: subscribe to Wavelog's QSO events on the MQTT broker and send each change to
+	 * DxQSO a moment after it happens. Changes to one station location are gathered for
+	 * LISTEN_GATHER seconds, so a batch edit of many QSOs goes up as one upload. Anything the
+	 * listener misses (it was stopped, the broker was down) the scheduled upload still finds.
+	 */
+	const LISTEN_GATHER = 2;
+
+	public function listen() {
+		if (!is_cli()) {
+			$this->output->set_status_header(403);
+			return;
+		}
+		$server = (string) ($this->config->item('mqtt_server') ?? '');
+		if ($server === '') {
+			echo "DxQSO listener: \$config['mqtt_server'] is not set, so Wavelog publishes no QSO events. Not listening.\n";
+			sleep(300);     // when run under a supervisor, do not restart in a tight loop
+			exit(1);
+		}
+		require_once FCPATH . 'src/phpMQTT.php';
+		$this->load->model('dxqso_model');
+		$this->db->save_queries = false;     // a long-running process must not keep every query
+		$prefix = (string) ($this->config->item('mqtt_prefix') ?? 'wavelog/');
+		$port = (int) ($this->config->item('mqtt_port') ?? 1883);
+
+		$mqtt = new Wavelog\phpMQTT($server, $port, uniqid('dxqso_'));
+		while (!$mqtt->connect(true, null, $this->config->item('mqtt_username') ?? null, $this->config->item('mqtt_password') ?? null)) {
+			echo date('c') . " DxQSO listener: cannot reach the MQTT broker at $server:$port, trying again in 30 s\n";
+			sleep(30);
+		}
+		$waiting = array();      // station_id => ['due' => time, 'edited' => keys, 'deleted' => keys]
+		$mqtt->subscribe(array($prefix . 'qso/#' => array('qos' => 0, 'function' =>
+			function ($topic, $message) use (&$waiting, $prefix) {
+				// qso/logged/<user>, qso/logged/api/<user>, qso/edited/<user>, qso/deleted/<user>
+				$what = explode('/', substr($topic, strlen($prefix)))[1] ?? '';
+				$qso = json_decode($message, true);
+				if (!is_array($qso) || !in_array($what, array('logged', 'edited', 'deleted'), true)
+					|| !ctype_digit((string) ($qso['station_id'] ?? ''))) {
+					return;
+				}
+				$station_id = (int) $qso['station_id'];
+				if (!isset($waiting[$station_id])) {
+					$waiting[$station_id] = array('due' => time() + self::LISTEN_GATHER, 'edited' => array(), 'deleted' => array());
+				}
+				if ($what !== 'logged' && ctype_digit((string) ($qso['COL_PRIMARY_KEY'] ?? ''))) {
+					$waiting[$station_id][$what][] = (int) $qso['COL_PRIMARY_KEY'];
+				}
+			})));
+		echo date('c') . " DxQSO listener: subscribed to {$prefix}qso/# on $server:$port\n";
+
+		while (true) {
+			$mqtt->proc();      // one message, or a short sleep; reconnects by itself
+			foreach ($waiting as $station_id => $w) {
+				if ($w['due'] > time()) {
+					continue;
+				}
+				unset($waiting[$station_id]);
+				$this->db->reconnect();      // the connection may have timed out while idle
+				$r = $this->dxqso_model->mqtt_changes($station_id, $w['edited'], $w['deleted']);
+				if ($r !== null) {
+					$station = $this->dxqso_model->station($station_id);
+					$this->report('upload', $station ?: (object) array('station_callsign' => '?', 'station_id' => $station_id),
+						sprintf('%d sent, %d rejected, %d deleted', $r['sent'], $r['rejected'], $r['deleted']), $r['errors']);
+				}
+			}
+		}
 	}
 
 	private function user_only() {
