@@ -90,11 +90,13 @@ class Dxqso_model extends CI_Model {
 			' coalesce(ds.station_token, "") as station_token, coalesce(ds.realtime, 1) as realtime,' .
 			' coalesce(ds.download, 1) as download, ds.synced_until,' .
 			' (select count(*) from ' . $table . ' q left join dxqso_qso x on x.qso_key = q.COL_PRIMARY_KEY' .
-			'   where q.station_id = sp.station_id and (x.qso_key is null or x.status in ("N", "M"))) as waiting,' .
+			// Same test as upload_station(): new, marked as changed, or edited since it was sent.
+			'   where q.station_id = sp.station_id and (x.qso_key is null or x.status in ("N", "M")' .
+			'   or (x.status in ("Y", "R") and q.last_modified > x.uploaded_at))) as waiting,' .
 			' (select count(*) from ' . $table . ' q join dxqso_qso x on x.qso_key = q.COL_PRIMARY_KEY' .
-			'   where q.station_id = sp.station_id and x.status = "Y") as synced,' .
+			'   where q.station_id = sp.station_id and x.status = "Y" and not q.last_modified > x.uploaded_at) as synced,' .
 			' (select count(*) from ' . $table . ' q join dxqso_qso x on x.qso_key = q.COL_PRIMARY_KEY' .
-			'   where q.station_id = sp.station_id and x.status = "R") as rejected' .
+			'   where q.station_id = sp.station_id and x.status = "R" and not q.last_modified > x.uploaded_at) as rejected' .
 			' from station_profile sp left join dxqso_station ds on ds.station_id = sp.station_id' .
 			' where sp.user_id = ? order by sp.station_profile_name', array($user_id))->result();
 	}
@@ -375,7 +377,7 @@ class Dxqso_model extends CI_Model {
 	 * ['sent' => n, 'rejected' => n, 'deleted' => n, 'errors' => [...]].
 	 */
 	function upload_station($station) {
-		$result = array('sent' => 0, 'rejected' => 0, 'deleted' => 0, 'errors' => array());
+		$result = array('sent' => 0, 'kept' => 0, 'rejected' => 0, 'deleted' => 0, 'errors' => array());
 		$result['deleted'] = $this->flush_deletes($station, $result['errors']);
 
 		if (!$this->load->is_loaded('AdifHelper')) {
@@ -428,6 +430,14 @@ class Dxqso_model extends CI_Model {
 			$r = $this->match_result($results, $i, $payload[$i]);
 			if ($r === null) {
 				continue;   // no verdict for this QSO: leave it pending, the next run retries
+			}
+			if (($r['action'] ?? '') === 'rejected' && stripos($r['reason'] ?? '', 'confirmed') !== false) {
+				// DxQSO never overwrites a confirmed QSO: it keeps its own confirmed record, which
+				// comes back here on the download. Nothing to fix and nothing to retry. Wavelog
+				// changes confirmed QSOs itself (its LoTW and QRZ downloads), so this is common.
+				$this->set_qso_state($row->COL_PRIMARY_KEY, $row->station_id, 'Y');
+				$result['kept']++;
+				continue;
 			}
 			if (($r['action'] ?? '') === 'rejected') {
 				// 'R' = DxQSO rejected it; an edit here sets it back to M and it is tried again.

@@ -68,7 +68,7 @@ class Dxqso extends CI_Controller {
 		$this->dxqso_model->purge_orphans();
 		foreach ($this->dxqso_model->stations() as $station) {
 			$r = $this->dxqso_model->upload_station($station);
-			$this->report('upload', $station, sprintf('%d sent, %d rejected, %d deleted', $r['sent'], $r['rejected'], $r['deleted']), $r['errors']);
+			$this->report('upload', $station, sprintf('%d sent, %d kept by DxQSO (confirmed), %d rejected, %d deleted', $r['sent'], $r['kept'], $r['rejected'], $r['deleted']), $r['errors']);
 		}
 	}
 
@@ -174,7 +174,7 @@ class Dxqso extends CI_Controller {
 				if ($r !== null) {
 					$station = $this->dxqso_model->station($station_id);
 					$this->report('upload', $station ?: (object) array('station_callsign' => '?', 'station_id' => $station_id),
-						sprintf('%d sent, %d rejected, %d deleted', $r['sent'], $r['rejected'], $r['deleted']), $r['errors']);
+						sprintf('%d sent, %d kept by DxQSO (confirmed), %d rejected, %d deleted', $r['sent'], $r['kept'], $r['rejected'], $r['deleted']), $r['errors']);
 				}
 			}
 		}

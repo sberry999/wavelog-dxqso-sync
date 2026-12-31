@@ -120,7 +120,9 @@ document.getElementById('dxqso-sync-now')?.addEventListener('click', async funct
 		for (const s of (body.stations || [])) {
 			const u = s.upload, d = s.download;
 			lines.push(s.station + ' (' + s.callsign + '): ' +
-				<?= json_encode(__("sent")); ?> + ' ' + u.sent + ', ' + <?= json_encode(__("rejected")); ?> + ' ' + u.rejected + ', ' +
+				<?= json_encode(__("sent")); ?> + ' ' + u.sent + ', ' +
+				(u.kept ? <?= json_encode(__("kept by DxQSO (confirmed)")); ?> + ' ' + u.kept + ', ' : '') +
+				<?= json_encode(__("rejected")); ?> + ' ' + u.rejected + ', ' +
 				<?= json_encode(__("deleted on DxQSO")); ?> + ' ' + u.deleted + ' · ' +
 				<?= json_encode(__("new")); ?> + ' ' + d.inserted + ', ' + <?= json_encode(__("updated")); ?> + ' ' + d.updated + ', ' +
 				<?= json_encode(__("matched")); ?> + ' ' + d.linked + ', ' + <?= json_encode(__("deleted here")); ?> + ' ' + d.deleted);
