@@ -3,9 +3,7 @@
 Each version is named after the Wavelog version it is made for, and matches a tag of the Docker
 image `ghcr.io/sberry999/wavelog-dxqso-sync`.
 
-## Unreleased
-
-In this repository for `install.sh`; not in a Docker image yet.
+## 3.2.8-dxqso.3 (2027-01-01)
 
 - **QRZ confirmations from DxQSO now show in Wavelog.** They were being dropped. The first download
   after you update reads your whole log once to fill in the ones you missed.
