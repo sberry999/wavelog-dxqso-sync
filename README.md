@@ -31,6 +31,7 @@ Only the add-on. Wavelog itself is not included.
 | `src/application/` | The add-on: a settings page, its controller and the sync model |
 | `install.sh` | Copies the add-on into a Wavelog folder |
 | `Dockerfile`, `docker/` | The official Wavelog image with the add-on installed and the listener started |
+| `CHANGELOG.md` | What changed in each version |
 
 ### How your changes reach DxQSO
 
