@@ -18,7 +18,8 @@
  *
  * Everything lives in tables of its own, created on first use (ensure_schema), so Wavelog's own
  * tables and migrations are untouched:
- *   dxqso_station          station location -> DxQSO key, switches, how far downloads have got
+ *   dxqso_station          station location -> DxQSO key, switches, how far downloads have got,
+ *                          whether older QRZ confirmations have been fetched
  *   dxqso_qso              QSO -> DxQSO id and upload status (N new, Y sent, M changed since,
  *                          R rejected). A QSO with no row has never been sent.
  *   dxqso_pending_deletes  deletes waiting for DxQSO to be reachable
@@ -58,7 +59,7 @@ class Dxqso_model extends CI_Model {
 		$this->ensure_schema();
 		$this->db->select('sp.station_id, sp.station_profile_name, sp.station_callsign, sp.user_id,' .
 			' ds.station_token as dxqso_station_token, ds.realtime as dxqso_realtime,' .
-			' ds.download as dxqso_download, ds.synced_until as dxqso_synced_until', false);
+			' ds.download as dxqso_download, ds.synced_until as dxqso_synced_until, ds.qrz_fetched as dxqso_qrz_fetched', false);
 		$this->db->from('dxqso_station ds');
 		$this->db->join('station_profile sp', 'sp.station_id = ds.station_id');
 		$this->db->where("ds.station_token <> ''", null, false);
@@ -212,7 +213,9 @@ class Dxqso_model extends CI_Model {
 				' realtime tinyint not null default 1,' .
 				' download tinyint not null default 1,' .
 				// The DxQSO time of the last completed download (ISO-8601, UTC). NULL = never.
-				' synced_until varchar(40) null default null' .
+				' synced_until varchar(40) null default null,' .
+				// 1 = a full download has brought the QRZ confirmations. See fetch_qrz_confirmations.
+				' qrz_fetched tinyint not null default 0' .
 				') engine=InnoDB default charset=utf8mb4');
 			// Earlier builds kept these on station_profile: carry them over once.
 			if ($this->db->field_exists('dxqso_station_token', 'station_profile')) {
@@ -230,6 +233,9 @@ class Dxqso_model extends CI_Model {
 						' values (?, "0", "pending", ?, ?, ?, ?)', array($job[0], $job[1], $job[2], $job[3], date('Y-m-d H:i:s')));
 				}
 			}
+		}
+		if (isset($have['dxqso_station']) && !$this->db->field_exists('qrz_fetched', 'dxqso_station')) {
+			$this->db->query('alter table dxqso_station add column qrz_fetched tinyint not null default 0');
 		}
 		if (!isset($have['dxqso_qso'])) {
 			$this->db->query('create table if not exists dxqso_qso (' .
@@ -570,9 +576,54 @@ class Dxqso_model extends CI_Model {
 			$next = $response['next'] ?: ($response['body']['next_token'] ?? null);
 		} while (!empty($next));
 
-		$this->db->where('station_id', $station->station_id)
-			->update('dxqso_station', array('synced_until' => gmdate('Y-m-d\TH:i:s\Z', $started)));
+		$done = array('synced_until' => gmdate('Y-m-d\TH:i:s\Z', $started));
+		if (empty($query['qso_since'])) {
+			$done['qrz_fetched'] = 1;      // that was everything, QRZ confirmations included
+		}
+		$this->db->where('station_id', $station->station_id)->update('dxqso_station', $done);
+		if (empty($done['qrz_fetched']) && empty($station->dxqso_qrz_fetched)) {
+			$this->fetch_qrz_confirmations($station, $result);
+		}
 		return $result;
+	}
+
+	/*
+	 * Once per location that synced with an earlier version, which dropped QRZ confirmations: read
+	 * the whole log and fill them in on the QSOs already linked. Nothing else is touched, and
+	 * "synced until" stays where it is: a full download leaves out deleted QSOs, so it must not
+	 * stand in for a normal one.
+	 */
+	private function fetch_qrz_confirmations($station, &$result) {
+		$table = $this->config->item('table_name');
+		$next = null;
+		do {
+			$response = $this->request_page($station, array('format' => 'json'), $next);
+			if ($response['code'] !== 200 || !is_array($response['body'])) {
+				$result['errors'][] = sprintf(__("Older QRZ confirmations for %s not fetched, will try again: %s"),
+					$station->station_callsign, $response['error'] ?: ('HTTP ' . $response['code']));
+				return;
+			}
+			foreach (($response['body']['qsos'] ?? array()) as $record) {
+				$record = array_change_key_case($record, CASE_UPPER);
+				$qrz = $this->qrz_columns($record);
+				if (!$qrz || empty($record['QSO_ID'])) {
+					continue;
+				}
+				$local = $this->db->query('select q.COL_PRIMARY_KEY, (x.status = "Y" and not q.last_modified > x.uploaded_at) as in_step' .
+					' from dxqso_qso x join ' . $table . ' q on q.COL_PRIMARY_KEY = x.qso_key' .
+					' where x.qso_id = ? and q.station_id = ? limit 1', array($record['QSO_ID'], $station->station_id))->row();
+				if ($local) {
+					$this->db->where('COL_PRIMARY_KEY', $local->COL_PRIMARY_KEY)->update($table, $qrz);
+					if ((int) $local->in_step === 1) {
+						// This write moved last_modified: without this the QSO would read as edited
+						// and go back to DxQSO. One with an edit still to send keeps waiting.
+						$this->set_qso_state($local->COL_PRIMARY_KEY, $station->station_id, 'Y');
+					}
+				}
+			}
+			$next = $response['next'] ?: ($response['body']['next_token'] ?? null);
+		} while (!empty($next));
+		$this->db->where('station_id', $station->station_id)->update('dxqso_station', array('qrz_fetched' => 1));
 	}
 
 	private function request_page($station, $query, $next) {
@@ -660,6 +711,10 @@ class Dxqso_model extends CI_Model {
 		if (($match[0] ?? '') === 'Found') {
 			$existing = $this->db->where('qso_key', $match[1])->get('dxqso_qso')->row();
 			if (!$existing || empty($existing->qso_id)) {
+				$qrz = $this->qrz_columns($record);
+				if ($qrz) {
+					$this->db->where('COL_PRIMARY_KEY', $match[1])->update($table, $qrz);
+				}
 				$this->set_qso_state($match[1], $station->station_id, 'Y', $qso_id);
 				$result['linked']++;
 				return;
@@ -707,7 +762,8 @@ class Dxqso_model extends CI_Model {
 		// The import fills MY_* (grid, park, city, zones...) from this station location. A
 		// download is DxQSO's record, made wherever the operator was: keep its own values.
 		// (Matters most with an account key, where one location receives every Station.)
-		$row = array_merge($row, $this->my_columns($record));
+		// Wavelog's import does not know DxQSO's QRZ confirmation, so that is added here too.
+		$row = array_merge($row, $this->my_columns($record), $this->qrz_columns($record));
 		// Saved here, so the new QSO's id comes from this insert and nowhere else: a match by
 		// call/time/band can land on a neighbour, and this record's DxQSO id would go onto it.
 		if (!$this->db->insert($table, $row)) {
@@ -732,15 +788,37 @@ class Dxqso_model extends CI_Model {
 		return $out;
 	}
 
-	/* COL_* values for an update from a downloaded record: only columns the log has. */
-	private function record_columns($record) {
+	/* The QSO table's columns: name => true when numeric (INT, DOUBLE...), false otherwise. */
+	private function log_columns() {
 		if ($this->columns === null) {
-			// Column name => true when the column is numeric (INT, DOUBLE...), false otherwise.
 			$this->columns = array();
 			foreach ($this->db->field_data($this->config->item('table_name')) as $field) {
 				$this->columns[$field->name] = (bool) preg_match('/int|double|float|decimal|real/i', (string) $field->type);
 			}
 		}
+		return $this->columns;
+	}
+
+	/*
+	 * DxQSO's QRZ confirmation, in the columns Wavelog's own QRZ download fills. ADIF has no
+	 * standard field for it, so DxQSO sends APP_DXQSO_QRZ_*. Only a confirmation is written: with
+	 * none to report DxQSO sends nothing, and one Wavelog fetched from QRZ itself must stand.
+	 */
+	private function qrz_columns($record) {
+		if (strtoupper((string) ($record['APP_DXQSO_QRZ_QSL_RCVD'] ?? '')) !== 'Y') {
+			return array();
+		}
+		$out = array('COL_QRZCOM_QSO_DOWNLOAD_STATUS' => 'Y');
+		$date = preg_replace('/\D/', '', (string) ($record['APP_DXQSO_QRZ_QSLRDATE'] ?? ''));
+		if (strlen($date) >= 8) {
+			$out['COL_QRZCOM_QSO_DOWNLOAD_DATE'] = substr($date, 0, 4) . '-' . substr($date, 4, 2) . '-' . substr($date, 6, 2);
+		}
+		return array_intersect_key($out, $this->log_columns());
+	}
+
+	/* COL_* values for an update from a downloaded record: only columns the log has. */
+	private function record_columns($record) {
+		$this->log_columns();
 		$never = array('COL_PRIMARY_KEY' => 1, 'COL_DXQSO_QSO_ID' => 1, 'COL_DXQSO_UPLOAD_STATUS' => 1,
 			'COL_DXQSO_UPLOAD_DATE' => 1, 'COL_TIME_ON' => 1, 'COL_TIME_OFF' => 1);
 		$out = array();
@@ -772,7 +850,7 @@ class Dxqso_model extends CI_Model {
 		if (!empty($record['TIME_OFF'])) {
 			$out['COL_TIME_OFF'] = $this->adif_datetime($record['QSO_DATE_OFF'] ?? ($record['QSO_DATE'] ?? ''), $record['TIME_OFF']);
 		}
-		return $out;
+		return array_merge($out, $this->qrz_columns($record));
 	}
 
 	/* '20261010' + '1405[30]' -> '2026-10-10 14:05:30' */
