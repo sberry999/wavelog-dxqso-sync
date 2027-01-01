@@ -229,7 +229,7 @@ class Dxqso_model extends CI_Model {
 					array('dxqso_download', 'Download QSO changes from DxQSO', 'index.php/dxqso/download', '5-59/15 * * * *'),
 				);
 				foreach ($jobs as $job) {
-					$this->db->query('insert ignore into cron (id, enabled, status, description, function, expression, modified)' .
+					$this->db->query('insert ignore into cron (id, enabled, status, description, `function`, expression, modified)' .
 						' values (?, "0", "pending", ?, ?, ?, ?)', array($job[0], $job[1], $job[2], $job[3], date('Y-m-d H:i:s')));
 				}
 			}
