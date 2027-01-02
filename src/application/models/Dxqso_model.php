@@ -483,6 +483,10 @@ class Dxqso_model extends CI_Model {
 	/* A QSO as DxQSO's JSON upload takes it: every ADIF field Wavelog exports, lower-case. */
 	function qso_payload($row) {
 		$fields = $this->parse_adif_record($this->adifhelper->getAdifLine($row));
+		// Wavelog's ADIF export carries its own QRZ download flag. Sent to DxQSO, it came back
+		// to every other logger on the account looking like a QRZ confirmation. DxQSO gets its
+		// QRZ confirmations from QRZ itself, so the flag is not sent.
+		unset($fields['QRZCOM_QSO_DOWNLOAD_STATUS'], $fields['QRZCOM_QSO_DOWNLOAD_DATE']);
 		$qso = array();
 		foreach ($fields as $name => $value) {
 			$qso[strtolower($name)] = $value;
@@ -735,7 +739,10 @@ class Dxqso_model extends CI_Model {
 
 		$adif = array();
 		foreach ($record as $name => $value) {
-			if (in_array($name, array('QSO_ID', 'DELETED', 'DELETED_AT'), true) || is_array($value)) {
+			// QRZCOM_QSO_DOWNLOAD_*: see record_columns(). Wavelog's import reads it as a QRZ
+			// confirmation, so it stays out; the real one is added from qrz_columns() below.
+			if (in_array($name, array('QSO_ID', 'DELETED', 'DELETED_AT', 'QRZCOM_QSO_DOWNLOAD_STATUS',
+					'QRZCOM_QSO_DOWNLOAD_DATE'), true) || is_array($value)) {
 				continue;
 			}
 			$value = (string) $value;
@@ -828,8 +835,12 @@ class Dxqso_model extends CI_Model {
 	/* COL_* values for an update from a downloaded record: only columns the log has. */
 	private function record_columns($record) {
 		$this->log_columns();
+		// QRZCOM_QSO_DOWNLOAD_* is only ever written by qrz_columns(), from DxQSO's own QRZ
+		// confirmation. In ADIF that field means "downloaded from QRZ", not "confirmed", and
+		// ADIF imports carry it that way; copied in, Wavelog showed it as confirmed.
 		$never = array('COL_PRIMARY_KEY' => 1, 'COL_DXQSO_QSO_ID' => 1, 'COL_DXQSO_UPLOAD_STATUS' => 1,
-			'COL_DXQSO_UPLOAD_DATE' => 1, 'COL_TIME_ON' => 1, 'COL_TIME_OFF' => 1);
+			'COL_DXQSO_UPLOAD_DATE' => 1, 'COL_TIME_ON' => 1, 'COL_TIME_OFF' => 1,
+			'COL_QRZCOM_QSO_DOWNLOAD_STATUS' => 1, 'COL_QRZCOM_QSO_DOWNLOAD_DATE' => 1);
 		$out = array();
 		foreach ($record as $name => $value) {
 			$col = 'COL_' . $name;

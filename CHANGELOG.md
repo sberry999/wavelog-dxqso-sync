@@ -3,6 +3,18 @@
 Each version is named after the Wavelog version it is made for, and matches a tag of the Docker
 image `ghcr.io/sberry999/wavelog-dxqso-sync`.
 
+## 3.2.8-dxqso.4 (2027-01-02)
+
+- **Only a real QRZ confirmation marks a QSO as QRZ confirmed.** In ADIF, the field
+  `QRZCOM_QSO_DOWNLOAD_STATUS` means "downloaded from QRZ", not "confirmed by QRZ". Wavelog's own
+  ADIF export carries it, the add-on sent it to DxQSO, and downloads copied it back into the column
+  Wavelog shows as *QRZ received*. QSOs that QRZ never confirmed could show as confirmed, with no
+  date, in Wavelog and in other loggers on the same DxQSO account. The add-on no longer sends that
+  field, and downloads no longer copy it, on edits or on new QSOs. DxQSO's QRZ confirmation, with
+  its date, is the only thing that sets it.
+- QSOs already marked this way are not changed by this update. A mark with no date that you did not
+  get from Wavelog's own QRZ download is most likely one of these, or came from an ADIF import.
+
 ## 3.2.8-dxqso.3 (2027-01-01)
 
 - **QRZ confirmations from DxQSO now show in Wavelog.** They were being dropped. The first download
